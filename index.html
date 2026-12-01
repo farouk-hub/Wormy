@@ -1,0 +1,392 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Stillwater — Apnea Log</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b1016;color:#e8eef4;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+  #wrap{position:relative;max-width:960px;margin:0 auto;top:50%;transform:translateY(-50%)}
+  canvas{display:block;width:100%;height:auto;border-radius:10px;touch-action:none}
+  .panel{position:absolute;inset:0;display:none;flex-direction:column;align-items:center;justify-content:center;
+    background:rgba(8,12,18,.82);border-radius:10px;text-align:center;padding:16px;box-sizing:border-box;overflow:auto}
+  .panel.on{display:flex}
+  h1{margin:0 0 4px;font-size:clamp(24px,5vw,42px);letter-spacing:.04em}
+  h2{margin:0 0 10px;font-size:clamp(20px,4vw,30px)}
+  p{margin:6px 0;color:#a9b8c6;font-size:14px;max-width:560px}
+  .row{display:flex;gap:12px;margin:14px 0;flex-wrap:wrap;justify-content:center}
+  button{font:inherit;font-weight:600;color:#e8eef4;background:#1c6e8c;border:0;border-radius:8px;padding:12px 20px;cursor:pointer}
+  button.alt{background:#8c5a1c}button.ghost{background:#2a3644}
+  button:hover{filter:brightness(1.15)}
+  button small{display:block;font-weight:400;opacity:.8;font-size:12px}
+  #log{font-size:13px;color:#a9b8c6;line-height:1.6;font-variant-numeric:tabular-nums}
+  #log b{color:#e8eef4}
+  #stats{font-size:15px;line-height:1.8;font-variant-numeric:tabular-nums}
+  #stats b{color:#fff}
+  .warn{font-size:12px;color:#d9a05b}
+  #breathe{position:absolute;right:14px;bottom:14px;display:none;background:#b23b3b}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="c" width="960" height="540"></canvas>
+  <button id="breathe">BREATHE <small>Enter</small></button>
+
+  <div id="menu" class="panel on">
+    <h1>STILLWATER</h1>
+    <p>A static apnea sim. Breathe up, take your last breath, then ride out the contractions for as long as you can.</p>
+    <div class="row">
+      <button class="alt" data-mode="dry">Dry hold<small>on the mat · no dive reflex</small></button>
+      <button data-mode="wet">Pool hold<small>face down · dive reflex, slow exit</small></button>
+    </div>
+    <p><b>SPACE / tap</b> — breathe during prep, then relax through each contraction as the ring closes.<br>
+       <b>ENTER</b> — end the hold and breathe. <b>M</b> — mute.</p>
+    <div id="log"></div>
+    <p class="warn">It's a game. Never practise real breath holds in water alone.</p>
+  </div>
+
+  <div id="result" class="panel">
+    <h2 id="verdict"></h2>
+    <div id="stats"></div>
+    <div class="row">
+      <button id="again">Again</button>
+      <button id="toMenu" class="ghost">Menu</button>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+const cv = document.getElementById('c'), g = cv.getContext('2d');
+const W = 960, H = 540, $ = id => document.getElementById(id);
+const SPEED = +new URLSearchParams(location.search).get('speed') || 1;
+const IN = 3.5, OUT = 5, CYCLES = 3, LEAD = 0.7;
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const mix = (a, b, t) => `rgb(${a.map((v, i) => Math.round(lerp(v, b[i], t))).join(',')})`;
+const fmt = s => s == null ? '—' : `${Math.floor(s / 60)}:${(s % 60).toFixed(1).padStart(4, '0')}`;
+
+let st = { scene: 'menu', mode: 'dry' }, clock = 0, keyDown = false, muted = false, ac = null;
+let bubbles = [], log = [];
+try { log = JSON.parse(localStorage.getItem('stillwaterLog') || '[]'); } catch (e) {}
+
+/* ---------- audio ---------- */
+function tone(freq, dur, vol) {
+  if (muted) return;
+  try {
+    ac = ac || new (window.AudioContext || window.webkitAudioContext)();
+    const o = ac.createOscillator(), a = ac.createGain();
+    o.type = 'sine'; o.frequency.value = freq;
+    a.gain.setValueAtTime(vol, ac.currentTime);
+    a.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(a).connect(ac.destination); o.start(); o.stop(ac.currentTime + dur);
+  } catch (e) {}
+}
+
+/* ---------- flow ---------- */
+function show(id) {
+  for (const p of document.querySelectorAll('.panel')) p.classList.toggle('on', p.id === id);
+  $('breathe').style.display = st.scene === 'hold' ? 'block' : 'none';
+}
+function renderLog() {
+  const best = m => log.filter(e => e.mode === m && e.valid).reduce((a, e) => Math.max(a, e.time), 0);
+  let h = `Best — dry <b>${fmt(best('dry') || null)}</b> · pool <b>${fmt(best('wet') || null)}</b>`;
+  for (const e of log.slice(-5).reverse())
+    h += `<br>${e.date} · ${e.mode === 'wet' ? 'pool' : 'dry'} · <b>${fmt(e.time)}</b> · ${e.count} contractions · ${e.verdict}`;
+  $('log').innerHTML = h;
+}
+function toMenu() { st = { scene: 'menu', mode: st.mode }; renderLog(); show('menu'); }
+function startPrep(mode) {
+  st = { scene: 'prep', mode, t: 0, lungs: 0.4, match: 0, total: 0, final: false, armed: false, spasm: 0, tension: 10, o2: 100 };
+  bubbles = []; show(null);
+}
+function startHold() {
+  const relax = st.total ? st.match / st.total : 0, fill = st.lungs, wet = st.mode === 'wet';
+  st = {
+    scene: 'hold', mode: st.mode, t: 0, relax, fill, lungs: fill,
+    o2: 100 * (0.78 + 0.22 * fill), co2: 18 - 14 * relax, tension: 22 - 16 * relax,
+    thr: wet ? 52 : 48, next: null, cue: null, count: 0, clean: 0, miss: 0, first: null,
+    spasm: 0, spo2: 99, hr: wet ? 66 : 74, beat: 0, msg: '', msgT: 0, exit: null
+  };
+  show(null);
+}
+function breathe() {
+  if (st.scene !== 'hold' || st.exit != null) return;
+  if (st.mode === 'wet') st.exit = st.t + 1.5; else endHold('clean');
+}
+function endHold(reason) {
+  if (reason !== 'blackout' && st.o2 < 10) reason = 'samba';
+  const valid = reason === 'clean' || reason === 'broke';
+  const verdict = { clean: 'clean hold', broke: 'broke early', samba: 'loss of motor control', blackout: 'blackout' }[reason];
+  const e = { mode: st.mode, time: +st.t.toFixed(1), first: st.first, count: st.count, verdict, valid,
+              date: new Date().toISOString().slice(5, 10) };
+  log.push(e); log = log.slice(-30);
+  try { localStorage.setItem('stillwaterLog', JSON.stringify(log)); } catch (err) {}
+  const pct = st.count ? Math.round(100 * st.clean / st.count) : 100;
+  $('verdict').textContent = { clean: 'Clean hold', broke: 'You broke — the urge won', samba: 'Samba — hold disqualified', blackout: 'Blackout — hold disqualified' }[reason];
+  $('stats').innerHTML =
+    `Time <b>${fmt(e.time)}</b> (${st.mode === 'wet' ? 'pool' : 'dry'})<br>` +
+    `First contraction <b>${fmt(st.first)}</b><br>` +
+    `Contractions <b>${st.count}</b> · relaxed through <b>${pct}%</b><br>` +
+    `Lowest SpO₂ <b>${Math.round(spo2Of(st.o2))}%</b> · breathe-up <b>${Math.round(st.relax * 100)}%</b>` +
+    (reason === 'blackout' ? '<br><span class="warn">Your buddy pulled you up. End it earlier.</span>' : '') +
+    (reason === 'samba' ? '<br><span class="warn">You pushed too deep into low O₂.</span>' : '');
+  st.scene = 'result'; st.reason = reason; st.cue = null;
+  show('result');
+}
+const spo2Of = o2 => 99 - Math.pow(100 - clamp(o2, 0, 100), 1.6) * 0.03;
+
+/* ---------- input ---------- */
+function press() {
+  if (keyDown) return; keyDown = true;
+  if (st.scene !== 'hold' || st.exit != null) return;
+  const c = st.cue;
+  if (c && !c.res) {
+    const d = Math.abs(st.t - c.at);
+    if (d < 0.12) { c.res = 'perfect'; st.tension -= 1.5; st.clean++; say('relaxed'); }
+    else if (d < 0.3) { c.res = 'good'; st.tension += 1.5; st.clean++; say('ok'); }
+    else { c.res = 'miss'; st.tension += 8; st.miss++; say('too early'); }
+  } else { st.tension += 5; say('flinch'); }
+}
+function release() { keyDown = false; }
+function say(m) { st.msg = m; st.msgT = 0.8; }
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) press(); }
+  else if (e.code === 'Enter' && st.scene === 'hold') { e.preventDefault(); breathe(); }
+  else if (e.code === 'Escape') toMenu();
+  else if (e.code === 'KeyM') muted = !muted;
+});
+addEventListener('keyup', e => { if (e.code === 'Space') release(); });
+cv.addEventListener('pointerdown', e => { e.preventDefault(); press(); });
+addEventListener('pointerup', release);
+for (const b of document.querySelectorAll('[data-mode]')) b.onclick = () => startPrep(b.dataset.mode);
+$('again').onclick = () => startPrep(st.mode);
+$('toMenu').onclick = toMenu;
+$('breathe').onclick = breathe;
+
+/* ---------- simulation ---------- */
+function update(dt) {
+  clock += dt;
+  for (const b of bubbles) { b.y -= dt * (40 + b.r * 6); b.x += Math.sin(clock * 3 + b.r) * 0.4; }
+  bubbles = bubbles.filter(b => b.y > 146);
+  if (st.spasm) st.spasm = Math.max(0, st.spasm - dt * 3.2);
+
+  if (st.scene === 'prep') {
+    st.t += dt;
+    const cyc = IN + OUT;
+    if (!st.final) {
+      st.wantIn = st.t % cyc < IN;
+      st.total += dt; if (keyDown === st.wantIn) st.match += dt;
+      if (st.t >= cyc * CYCLES) st.final = true;
+    }
+    st.lungs = clamp(st.lungs + (keyDown ? dt / IN : -dt / OUT) * 0.85, 0.15, 1);
+    if (st.final) { if (keyDown) st.armed = true; else if (st.armed) startHold(); }
+  }
+  else if (st.scene === 'hold') {
+    st.t += dt;
+    const wet = st.mode === 'wet';
+    const reflex = wet ? 1 - 0.14 * Math.min(1, st.t / 30) : 1;      // mammalian dive reflex
+    st.o2 -= dt * (100 / 235) * reflex * (1 + st.tension / 100 * 0.7);
+    st.co2 += dt * (100 / 190) * (1 + st.tension / 100 * 0.3);
+    const urge = clamp((st.co2 - st.thr) / 75, 0, 1.3);
+    st.urge = urge;
+    st.tension = clamp(st.tension + dt * (urge * 2.6 - 1.2), 0, 100);
+
+    // involuntary diaphragm contractions: start once CO2 crosses threshold, then come faster and faster
+    if (st.exit == null) {
+      if (st.co2 >= st.thr && st.next == null) st.next = st.t + 1.2;
+      if (st.next != null && !st.cue && st.t >= st.next - LEAD) st.cue = { at: st.next };
+      const c = st.cue;
+      if (c) {
+        if (!c.fired && st.t >= c.at) {
+          c.fired = true; st.count++; if (st.first == null) st.first = +st.t.toFixed(1);
+          st.spasm = c.res && c.res !== 'miss' ? 0.65 : 1.15;
+          tone(42, 0.22, 0.35);
+        }
+        if (st.t >= c.at + 0.3) {
+          if (!c.res) { st.tension += 10; st.miss++; say('tense!'); }
+          if (!c.res || c.res === 'miss') {
+            st.o2 -= 1;
+            if (wet) for (let i = 0; i < 4; i++) bubbles.push({ x: 338 + Math.random() * 14, y: 205, r: 2 + Math.random() * 4 });
+          }
+          st.next = c.at + lerp(9, 1.3, Math.min(1, urge)) * (0.8 + Math.random() * 0.4);
+          st.cue = null;
+        }
+      }
+    } else if (st.t >= st.exit) return endHold('clean');
+
+    st.spo2 += (spo2Of(st.o2) - st.spo2) * Math.min(1, dt / 8);        // oximeter lag
+    const hrT = (wet ? 56 : 72) + st.tension * 0.45 - Math.max(0, 30 - st.o2) * 0.5;
+    st.hr += (hrT - st.hr) * Math.min(1, dt / 4);
+    st.beat += dt * st.hr / 60;
+    if (st.beat >= 1) { st.beat -= 1; st.pulse = 1; tone(58, 0.12, 0.18); }
+    st.pulse = Math.max(0, (st.pulse || 0) - dt * 4);
+    if (st.msgT > 0) st.msgT -= dt;
+
+    if (st.o2 <= 0) return endHold('blackout');
+    if (st.tension >= 100) return endHold('broke');
+  }
+  else if (st.scene === 'result') {
+    st.lungs = 0.55 + 0.4 * Math.sin(clock * (st.reason === 'blackout' ? 1.2 : 3.2));
+    st.tension = Math.max(0, st.tension - dt * 12); st.o2 = Math.min(100, st.o2 + dt * 14);
+  }
+}
+
+/* ---------- drawing ---------- */
+function figure(cx, cy, flip, hang) {
+  const lungs = st.lungs ?? 0.5, sp = st.spasm || 0, tension = st.tension || 0, o2 = st.o2 ?? 100;
+  g.save(); g.translate(cx, cy - Math.sin(clock * 38) * sp * 3 * (flip ? -1 : 1)); if (flip) g.scale(1, -1);
+  const cyan = clamp((35 - o2) / 35, 0, 1);
+  const skin = mix([232, 184, 150], cyan > 0 ? [170, 160, 185] : [216, 118, 108], cyan > 0 ? cyan * 0.6 : tension / 100 * 0.55);
+  const suit = '#22406b';
+  g.lineCap = g.lineJoin = 'round';
+  // legs + feet
+  g.strokeStyle = suit; g.lineWidth = 30; g.beginPath(); g.moveTo(95, -3); g.lineTo(215, -3 - sp * 7); g.lineTo(325, 1); g.stroke();
+  g.strokeStyle = skin; g.lineWidth = 15; g.beginPath(); g.moveTo(336, 2); g.lineTo(350, -16); g.stroke();
+  // neck
+  g.lineWidth = 17; g.beginPath(); g.moveTo(-104, -4); g.lineTo(-124, -7); g.stroke();
+  // torso: chest heaves up and belly sucks in on each contraction
+  const chest = 36 + lungs * 12 + sp * 8, belly = 31 + lungs * 5 - sp * 14;
+  g.fillStyle = suit; g.beginPath(); g.moveTo(-106, 14); g.lineTo(-106, -8);
+  g.bezierCurveTo(-96, -chest - 6, -30, -chest - 4, 0, -(chest + belly) / 2);
+  g.bezierCurveTo(30, -belly + 2, 72, -belly, 108, -18);
+  g.lineTo(108, 14); g.closePath(); g.fill();
+  g.strokeStyle = 'rgba(255,255,255,.18)'; g.lineWidth = 2; g.beginPath(); g.moveTo(-10, 12); g.lineTo(-10, -(chest + belly) / 2 + 3); g.stroke();
+  // arm
+  g.strokeStyle = skin; g.lineWidth = 14; g.beginPath(); g.moveTo(-78, -4);
+  if (hang) { g.lineTo(-92, -62); g.lineTo(-74, -112 - sp * 6); } else { g.lineTo(-8, 8); g.lineTo(62, 6); }
+  g.stroke();
+  // head
+  g.fillStyle = skin; g.beginPath(); g.arc(-146, -8, 27, 0, 7); g.fill();
+  g.fillStyle = '#3a2418'; g.beginPath(); g.arc(-146, -8, 28, 0.2 * Math.PI, 1.25 * Math.PI); g.closePath(); g.fill();
+  g.beginPath(); g.arc(-172, 12, 11, 0, 7); g.fill();
+  g.fillStyle = skin; g.beginPath(); g.moveTo(-146, -34); g.lineTo(-139, -42); g.lineTo(-133, -32); g.fill();   // nose
+  g.strokeStyle = '#3a2418'; g.lineWidth = 2.2; g.beginPath();
+  if (sp > 0.4) { g.moveTo(-158, -22); g.lineTo(-150, -19); g.lineTo(-158, -16); }                              // squeezed shut
+  else g.arc(-154, -21, 5, 1.1 * Math.PI, 1.9 * Math.PI, true);
+  g.stroke();
+  g.strokeStyle = mix([176, 74, 80], [84, 92, 170], cyan); g.lineWidth = 3;                                     // lips go blue with low O2
+  g.beginPath(); g.moveTo(-131, -27); g.lineTo(-128, -22); g.stroke();
+  g.restore();
+}
+
+function sceneDry() {
+  let gr = g.createLinearGradient(0, 0, 0, 414); gr.addColorStop(0, '#241f38'); gr.addColorStop(1, '#3b2f4c');
+  g.fillStyle = gr; g.fillRect(0, 0, W, 414);
+  g.fillStyle = '#0f1b33'; g.fillRect(640, 60, 190, 170);                       // window
+  g.fillStyle = '#f3ecd0'; g.beginPath(); g.arc(775, 105, 20, 0, 7); g.fill();
+  g.strokeStyle = '#51435f'; g.lineWidth = 8; g.strokeRect(640, 60, 190, 170);
+  g.beginPath(); g.moveTo(735, 60); g.lineTo(735, 230); g.stroke();
+  gr = g.createRadialGradient(150, 150, 5, 150, 150, 260); gr.addColorStop(0, 'rgba(255,196,120,.35)'); gr.addColorStop(1, 'rgba(255,196,120,0)');
+  g.fillStyle = gr; g.fillRect(0, 0, 460, 414);                                 // lamp glow
+  g.fillStyle = '#d9a05b'; g.beginPath(); g.moveTo(120, 170); g.lineTo(180, 170); g.lineTo(165, 120); g.lineTo(135, 120); g.fill();
+  g.fillStyle = '#4a3b2d'; g.fillRect(147, 170, 6, 244);
+  g.fillStyle = '#5b4534'; g.fillRect(0, 414, W, 126);
+  g.strokeStyle = 'rgba(0,0,0,.18)'; g.lineWidth = 2;
+  for (let y = 440; y < H; y += 30) { g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); }
+  g.fillStyle = '#2a7f7a'; g.beginPath(); g.roundRect(250, 410, 620, 16, 8); g.fill();   // mat
+  figure(490, 396, false, false);
+}
+
+function sceneWet(faceDown) {
+  g.fillStyle = '#bfe3f0'; g.fillRect(0, 0, W, 150);
+  g.fillStyle = '#e9f1f4'; g.fillRect(0, 96, W, 30); g.fillStyle = '#9bb9c6'; g.fillRect(0, 126, W, 24);
+  const gr = g.createLinearGradient(0, 150, 0, H); gr.addColorStop(0, '#1583a8'); gr.addColorStop(1, '#063049');
+  g.fillStyle = gr; g.fillRect(0, 150, W, H - 150);
+  g.strokeStyle = 'rgba(255,255,255,.07)'; g.lineWidth = 2;                     // pool tiles
+  for (let x = 0; x < W; x += 60) { g.beginPath(); g.moveTo(x, 470); g.lineTo(x - 30, H); g.stroke(); }
+  g.beginPath(); g.moveTo(0, 470); g.lineTo(W, 470); g.stroke();
+  for (let i = 0; i < 6; i++) {                                                 // light rays
+    const x = 80 + i * 160 + Math.sin(clock * 0.4 + i) * 25;
+    g.fillStyle = 'rgba(255,255,255,.045)'; g.beginPath(); g.moveTo(x, 150); g.lineTo(x + 50, 150); g.lineTo(x - 40, H); g.lineTo(x - 130, H); g.fill();
+  }
+  figure(490, faceDown ? 176 : 150, faceDown, faceDown);
+  g.fillStyle = 'rgba(255,255,255,.5)';
+  for (const b of bubbles) { g.beginPath(); g.arc(b.x, b.y, b.r, 0, 7); g.fill(); }
+  g.fillStyle = 'rgba(21,131,168,.55)'; g.beginPath(); g.moveTo(0, 150);       // surface, drawn over the body
+  for (let x = 0; x <= W; x += 20) g.lineTo(x, 150 + Math.sin(x * 0.03 + clock * 2) * 3);
+  g.lineTo(W, 166); g.lineTo(0, 166); g.fill();
+}
+
+function bar(x, y, w, label, v, col) {
+  g.fillStyle = 'rgba(0,0,0,.45)'; g.beginPath(); g.roundRect(x, y, w, 12, 6); g.fill();
+  g.fillStyle = col; g.beginPath(); g.roundRect(x, y, Math.max(12, w * clamp(v, 0, 1)), 12, 6); g.fill();
+  g.fillStyle = '#e8eef4'; g.font = '12px system-ui'; g.textAlign = 'left'; g.fillText(label, x, y - 5);
+}
+
+function draw() {
+  const wet = st.mode === 'wet', holding = st.scene === 'hold';
+  if (wet) sceneWet(holding); else sceneDry();
+
+  if (st.scene === 'prep') {
+    g.fillStyle = 'rgba(8,12,18,.55)'; g.fillRect(0, wet ? 250 : 0, W, wet ? 200 : 190);
+    const y = wet ? 350 : 95;
+    g.strokeStyle = 'rgba(255,255,255,.25)'; g.lineWidth = 2; g.beginPath(); g.arc(150, y, 62, 0, 7); g.stroke();
+    g.fillStyle = keyDown ? '#5cc8e8' : '#3b7f96'; g.beginPath(); g.arc(150, y, 14 + st.lungs * 48, 0, 7); g.fill();
+    g.fillStyle = '#fff'; g.textAlign = 'left'; g.font = '600 26px system-ui';
+    if (st.final) {
+      g.fillText('Last breath', 240, y - 12);
+      g.font = '16px system-ui'; g.fillStyle = '#c6d3de';
+      g.fillText('Hold SPACE to fill your lungs — release to start the hold.', 240, y + 16);
+    } else {
+      g.fillText(st.wantIn ? 'Inhale — hold SPACE' : 'Exhale — release', 240, y - 12);
+      g.font = '16px system-ui'; g.fillStyle = '#c6d3de';
+      const n = Math.min(CYCLES, Math.floor(st.t / (IN + OUT)) + 1);
+      g.fillText(`Breathe-up ${n}/${CYCLES} · calm ${Math.round(100 * (st.total ? st.match / st.total : 1))}%`, 240, y + 16);
+    }
+  }
+
+  if (holding) {
+    // tunnel vision as O2 falls, red flash on a hard contraction
+    const dark = clamp((32 - st.o2) / 32, 0, 1);
+    if (dark > 0) {
+      const v = g.createRadialGradient(W / 2, H / 2, 260 - dark * 180, W / 2, H / 2, 620);
+      v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, `rgba(0,0,0,${0.95 * dark})`);
+      g.fillStyle = v; g.fillRect(0, 0, W, H);
+    }
+    if (st.spasm > 0.7) { g.fillStyle = `rgba(190,40,40,${(st.spasm - 0.7) * 0.35})`; g.fillRect(0, 0, W, H); }
+
+    g.fillStyle = 'rgba(8,12,18,.6)'; g.beginPath(); g.roundRect(W / 2 - 150, 12, 300, 82, 10); g.fill();
+    g.textAlign = 'center'; g.fillStyle = '#fff'; g.font = '700 48px system-ui';
+    g.fillText(fmt(st.t), W / 2, 58);
+    g.font = '14px system-ui'; g.fillStyle = '#c6d3de';
+    g.fillText(st.exit != null ? 'coming up…' : st.first == null ? 'easy phase — stay loose' : `struggle phase · ${st.count} contractions`, W / 2, 82);
+
+    g.fillStyle = 'rgba(8,12,18,.6)'; g.beginPath(); g.roundRect(18, 18, 200, 132, 10); g.fill();
+    g.textAlign = 'left'; g.font = '600 22px system-ui';
+    g.fillStyle = st.spo2 < 75 ? '#ff6b6b' : st.spo2 < 88 ? '#ffc857' : '#7be0a2';
+    g.fillText(`SpO₂ ${Math.round(st.spo2)}%`, 32, 48);
+    g.fillStyle = '#ff8a8a'; g.font = `600 ${20 + st.pulse * 4}px system-ui`;
+    g.fillText(`♥ ${Math.round(st.hr)}`, 32, 78);
+    bar(32, 104, 172, 'composure', 1 - st.tension / 100, st.tension > 75 ? '#ff6b6b' : '#5cc8e8');
+    bar(32, 134, 172, 'urge to breathe', (st.co2 - 4) / (st.thr + 71), '#d9a05b');
+
+    // contraction cue: ring closes on the diaphragm
+    const bx = 500, by = wet ? 208 : 364, c = st.cue;
+    if (c) {
+      const k = clamp((c.at - st.t) / LEAD, 0, 1);
+      g.lineWidth = 4; g.strokeStyle = 'rgba(255,255,255,.55)'; g.beginPath(); g.arc(bx, by, 24, 0, 7); g.stroke();
+      g.strokeStyle = c.res === 'miss' ? '#ff6b6b' : c.res ? '#7be0a2' : '#ffc857';
+      g.beginPath(); g.arc(bx, by, 24 + 90 * k, 0, 7); g.stroke();
+      if (st.count < 3) { g.fillStyle = '#fff'; g.font = '600 13px system-ui'; g.textAlign = 'center'; g.fillText('SPACE', bx, by + (wet ? 58 : -42)); }
+    }
+    if (st.msgT > 0) {
+      g.globalAlpha = Math.min(1, st.msgT * 2); g.textAlign = 'center'; g.font = '600 18px system-ui';
+      g.fillStyle = /relaxed|ok/.test(st.msg) ? '#7be0a2' : '#ff8a8a';
+      g.fillText(st.msg, bx + 110, by + (wet ? 70 : -60)); g.globalAlpha = 1;
+    }
+    if (st.o2 < 14) { g.textAlign = 'center'; g.fillStyle = '#ff6b6b'; g.font = '700 22px system-ui'; g.fillText('BREATHE NOW', W / 2, 120); }
+  }
+}
+
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000) * SPEED; last = now;
+  update(dt); draw(); requestAnimationFrame(frame);
+}
+window.__game = { get st() { return st; } };
+renderLog(); requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
