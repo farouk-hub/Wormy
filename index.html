@@ -106,7 +106,7 @@ function startHold() {
   st = {
     scene: 'hold', mode: st.mode, t: 0, relax, fill, lungs: fill,
     o2: 100 * (0.78 + 0.22 * fill), co2: 18 - 14 * relax, tension: 22 - 16 * relax,
-    thr: wet ? 52 : 48, next: null, cue: null, count: 0, clean: 0, miss: 0, first: null,
+    thr: wet ? 38 : 34, next: null, cue: null, count: 0, clean: 0, miss: 0, first: null,
     spasm: 0, spo2: 99, hr: wet ? 66 : 74, beat: 0, msg: '', msgT: 0, exit: null
   };
   show(null);
@@ -188,8 +188,8 @@ function update(dt) {
     const wet = st.mode === 'wet';
     const reflex = wet ? 1 - 0.14 * Math.min(1, st.t / 30) : 1;      // mammalian dive reflex
     st.o2 -= dt * (100 / 235) * reflex * (1 + st.tension / 100 * 0.7);
-    st.co2 += dt * (100 / 190) * (1 + st.tension / 100 * 0.3);
-    const urge = clamp((st.co2 - st.thr) / 75, 0, 1.3);
+    st.co2 += dt * (100 / 150) * (1 + st.tension / 100 * 0.3);
+    const urge = clamp((st.co2 - st.thr) / 60, 0, 1.3);
     st.urge = urge;
     st.tension = clamp(st.tension + dt * (urge * 2.6 - 1.2), 0, 100);
 
@@ -210,10 +210,12 @@ function update(dt) {
             st.o2 -= 1;
             if (wet) for (let i = 0; i < 4; i++) { const [mx, my] = mouthScr(); bubbles.push({ x: mx - 6 + Math.random() * 12, y: my, r: 3 + Math.random() * 5 }); }
           }
-          st.next = c.at + lerp(9, 1.3, Math.min(1, urge)) * (0.8 + Math.random() * 0.4);
+          st.next = c.at + lerp(5, 1.0, Math.min(1, urge)) * (0.8 + Math.random() * 0.4);
           st.cue = null;
         }
       }
+      // small diaphragm flutters between the big contractions once the struggle phase starts
+      if (st.first != null && !st.cue && st.spasm < 0.15 && Math.random() < dt * (0.5 + urge * 1.2)) st.spasm = 0.18 + Math.random() * 0.2;
     } else if (st.t >= st.exit) return endHold('clean');
 
     st.spo2 += (spo2Of(st.o2) - st.spo2) * Math.min(1, dt / 8);        // oximeter lag
@@ -234,48 +236,170 @@ function update(dt) {
 }
 
 /* ---------- drawing ---------- */
+// Each mode: source size, where it lands on the 1280x720 canvas, body axis (toward head) and landmarks in source px.
+const MODES = {
+  dry: { size: [1024, 764], dest: [0, -60, 1280, 955], axis: [-1, 0], face: [122, 330], chest: [280, 345], belly: [392, 348], mouth: [150, 335], R: 75 },
+  wet: { size: [768, 864], dest: [640, 0, 640, 720], axis: [0, -1], face: [385, 135], chest: [385, 305], belly: [385, 422], mouth: [385, 165], R: 105 },
+};
 const ART = {};
 for (const k of ['dry-calm', 'dry-tense', 'wet-calm', 'wet-tense']) { const i = new Image(); i.src = `art/${k}.jpg`; ART[k] = i; }
-const AX = 640, AS = 720 / 864;                       // art panel: 768x864 source drawn at x 640..1280
-const BELLY = { dry: [384, 470], wet: [384, 440] }, MOUTH = [384, 192];
 const ell = (x, y, rx, ry) => { g.beginPath(); g.ellipse(x, y, rx, ry, 0, 0, Math.PI * 2); };
+const anim = { k: 0, faceK: 0, bodyK: 0 };
 let jolt = [0, 0];
-function mouthScr() { return [AX + MOUTH[0] * AS + jolt[0], MOUTH[1] * AS + jolt[1]]; }
-function bellyScr() { const b = BELLY[st.mode]; return [AX + b[0] * AS + jolt[0], b[1] * AS + jolt[1]]; }
+const toScr = ([x, y]) => { const M = MODES[st.mode], [dx, dy, dw, dh] = M.dest; return [dx + x * dw / M.size[0] + jolt[0], dy + y * dh / M.size[1] + jolt[1]]; };
+const mouthScr = () => toScr(MODES[st.mode].mouth);
+const bellyScr = () => toScr(MODES[st.mode].belly);
 
-function scene() {
-  const m = st.mode, hold = st.scene === 'hold', res = st.scene === 'result';
+/* WebGL mesh warp: the illustration is a deformable mesh, so the body actually moves */
+const VS = `
+attribute vec2 a_pos;
+uniform vec2 u_size, u_axis, u_face, u_chest, u_belly;
+uniform float u_R, u_breath, u_k, u_faceK, u_pulse, u_t, u_wet;
+varying vec2 v_uv;
+float g2(vec2 l, float ru, float rv) { return exp(-(l.x * l.x) / (ru * ru) - (l.y * l.y) / (rv * rv)); }
+void main() {
+  vec2 A = u_axis, P = vec2(-A.y, A.x), p = a_pos, d = vec2(0.0);
+  vec2 dc = p - u_chest, lc = vec2(dot(dc, A), dot(dc, P));
+  vec2 db = p - u_belly, lb = vec2(dot(db, A), dot(db, P));
+  vec2 df = p - u_face,  lf = vec2(dot(df, A), dot(df, P));
+  float R = u_R;
+  // chest: swells with each breath, tiny heartbeat throb
+  float wc = g2(lc, 1.3 * R, 1.7 * R);
+  d += dc * wc * (0.06 * u_breath + 0.007 * u_pulse);
+  // belly: rises with diaphragm breathing, then sucks in and pulls up toward the ribs on a contraction
+  float wb = g2(lb, 1.1 * R, 1.6 * R);
+  d += P * lb.y * wb * (0.04 * u_breath - 0.16 * u_k);
+  d += A * wb * R * (0.12 * u_k - 0.02 * u_breath);
+  // shoulders + head jerk on a contraction
+  float upper = smoothstep(-0.8 * R, 0.8 * R, lc.x) * exp(-(lc.y * lc.y) / (6.0 * R * R));
+  d += A * upper * u_k * 0.09 * R;
+  // face scrunches while straining
+  float wf = g2(lf, 0.6 * R, 0.6 * R);
+  d -= df * wf * 0.06 * u_faceK;
+  // idle head sway
+  d += P * g2(lf, 1.3 * R, 1.3 * R) * sin(u_t * 0.7) * (1.5 + u_wet * 2.5);
+  // underwater: hair drifts, arms float
+  float dist = length(lf);
+  float wh = u_wet * smoothstep(0.75 * R, 1.6 * R, dist) * exp(-(dist * dist) / (9.0 * R * R)) * step(-0.4 * R, lf.x);
+  d += (P * sin(u_t * 1.3 + lf.x * 0.025 + lf.y * 0.02) * 10.0 + A * cos(u_t * 1.1 + lf.y * 0.03) * 6.0) * wh;
+  float wa = u_wet * smoothstep(1.25 * R, 2.0 * R, abs(lc.y)) * smoothstep(1.0 * R, -1.0 * R, lc.x);
+  d += (A * sin(u_t * 0.9 + sign(lc.y)) * 6.0 + P * sign(lc.y) * sin(u_t * 0.7) * 4.0) * wa;
+  vec2 q = p + d;
+  gl_Position = vec4(q.x / u_size.x * 2.0 - 1.0, 1.0 - q.y / u_size.y * 2.0, 0.0, 1.0);
+  v_uv = a_pos / u_size;
+}`;
+const FS = `
+precision highp float;
+varying vec2 v_uv;
+uniform sampler2D u_a, u_b;
+uniform vec2 u_size, u_face, u_belly, u_axis;
+uniform float u_R, u_faceK, u_bodyK;
+void main() {
+  vec2 p = v_uv * u_size;
+  vec2 f = p - u_face, b = p - u_belly;
+  float bu = dot(b, u_axis) / (1.0 * u_R), bv = dot(b, vec2(-u_axis.y, u_axis.x)) / (0.62 * u_R);
+  float m = exp(-dot(f, f) / (0.7 * u_R * 0.7 * u_R)) * u_faceK + exp(-(bu * bu + bv * bv)) * u_bodyK;
+  gl_FragColor = mix(texture2D(u_a, v_uv), texture2D(u_b, v_uv), clamp(m, 0.0, 1.0));
+}`;
+const warp = (() => { try {
+  const c = document.createElement('canvas');
+  const gl = c.getContext('webgl', { preserveDrawingBuffer: true, premultipliedAlpha: false });
+  if (!gl) return null;
+  const sh = (t, s) => { const o = gl.createShader(t); gl.shaderSource(o, s); gl.compileShader(o); if (!gl.getShaderParameter(o, gl.COMPILE_STATUS)) throw gl.getShaderInfoLog(o); return o; };
+  const pr = gl.createProgram();
+  gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS)); gl.linkProgram(pr);
+  if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) { console.warn('mesh warp off:', gl.getProgramInfoLog(pr)); return null; }
+  gl.useProgram(pr);
+  const U = n => gl.getUniformLocation(pr, n);
+  const buf = gl.createBuffer(), tex = {}, meshes = {};
+  let ok = true;
+  function mesh(w, h) {
+    const N = 72, M = Math.round(N * h / w), v = [];
+    const P = (i, j) => [i / N * w, j / M * h];
+    for (let j = 0; j < M; j++) for (let i = 0; i < N; i++) v.push(...P(i, j), ...P(i + 1, j), ...P(i, j + 1), ...P(i + 1, j), ...P(i + 1, j + 1), ...P(i, j + 1));
+    return new Float32Array(v);
+  }
+  function texture(img) {
+    if (tex[img.src]) return tex[img.src];
+    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);   // throws if the image is cross-origin tainted
+    for (const [k, v] of [[gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    return tex[img.src] = t;
+  }
+  return {
+    get ok() { return ok; },
+    render(M, a, b, u) {
+      try {
+        const [w, h] = M.size;
+        if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+        gl.viewport(0, 0, w, h); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+        const key = w + 'x' + h; meshes[key] = meshes[key] || mesh(w, h);
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf); gl.bufferData(gl.ARRAY_BUFFER, meshes[key], gl.STREAM_DRAW);
+        const loc = gl.getAttribLocation(pr, 'a_pos'); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+        gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texture(a)); gl.uniform1i(U('u_a'), 0);
+        gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texture(b)); gl.uniform1i(U('u_b'), 1);
+        gl.uniform2fv(U('u_size'), M.size); gl.uniform2fv(U('u_axis'), M.axis);
+        gl.uniform2fv(U('u_face'), M.face); gl.uniform2fv(U('u_chest'), M.chest); gl.uniform2fv(U('u_belly'), M.belly);
+        gl.uniform1f(U('u_R'), M.R);
+        for (const k in u) gl.uniform1f(U('u_' + k), u[k]);
+        gl.drawArrays(gl.TRIANGLES, 0, meshes[key].length / 2);
+        return c;
+      } catch (e) { ok = false; console.warn('mesh warp off:', e); return null; }
+    }
+  };
+} catch (e) { console.warn('mesh warp off:', e); return null; } })();
+
+function scene(dt) {
+  const m = st.mode, M = MODES[m], hold = st.scene === 'hold', res = st.scene === 'result';
   const sp = hold || res ? Math.min(1.2, st.spasm || 0) : 0;
   const ten = hold ? clamp(st.tension / 100, 0, 1) : 0;
-  const tense = clamp(Math.max(sp * 1.15, (ten - 0.55) * 1.6, hold ? (st.urge || 0) - 0.9 : 0), 0, 1);
-  const sc = 1 + (st.lungs ?? 0.55) * 0.014 + sp * 0.012;
-  jolt = [sp > 0.05 ? Math.sin(clock * 47) * sp * 2.5 : 0, -sp * 6 + (m === 'wet' ? Math.sin(clock * 0.8) * 4 : 0)];
+  const e = Math.min(1, dt * 20);
+  anim.k += (sp - anim.k) * e;
+  const faceT = clamp(Math.max(anim.k * 1.1, (ten - 0.45) * 1.5, hold ? (st.urge || 0) * 0.5 : 0), 0, 1);
+  anim.faceK += (faceT - anim.faceK) * Math.min(1, dt * (faceT > anim.faceK ? 10 : 3));
+  anim.bodyK += (clamp(anim.k * 1.3, 0, 1) - anim.bodyK) * e;
+  let breath;
+  if (st.scene === 'prep') breath = (st.lungs - 0.5) * 2;
+  else if (hold) breath = (st.fill - 0.5) * 2 * (st.exit != null ? 0.6 : 1);
+  else if (res) breath = (st.lungs - 0.55) * 3;
+  else breath = Math.sin(clock * 1.1) * 0.8;
+  jolt = [anim.k > 0.05 ? Math.sin(clock * 47) * anim.k * 2 : 0, m === 'wet' ? Math.sin(clock * 0.8) * 4 - (st.exit != null ? 0 : 0) : 0];
+
   const a = ART[m + '-calm'], b = ART[m + '-tense'];
   g.fillStyle = '#05080c'; g.fillRect(0, 0, W, H);
-  if (!a.naturalWidth) return;
-  g.save(); g.filter = 'blur(26px) brightness(.42) saturate(1.2)'; g.drawImage(a, -40, -380, 1360, 1530); g.restore();
-  g.save(); g.beginPath(); g.rect(AX, 0, W - AX, H); g.clip();
-  g.translate(AX + 320 + jolt[0], 360 + jolt[1]); g.scale(sc, sc); g.translate(-320, -360);
-  g.drawImage(a, 0, 0, 640, 720);
-  if (tense > 0.01 && b.naturalWidth) { g.globalAlpha = tense; g.drawImage(b, 0, 0, 640, 720); g.globalAlpha = 1; }
+  if (!a.naturalWidth || !b.naturalWidth) return;
+  const [dx, dy, dw, dh] = M.dest;
+  if (m === 'wet') { g.save(); g.filter = 'blur(26px) brightness(.42) saturate(1.2)'; g.drawImage(a, -40, -380, 1360, 1530); g.restore(); }
+  const out = warp && warp.ok ? warp.render(M, a, b, { breath, k: anim.k, faceK: anim.faceK, bodyK: anim.bodyK, pulse: hold ? st.pulse || 0 : 0, t: clock, wet: m === 'wet' ? 1 : 0 }) : null;
+  g.save(); g.beginPath(); g.rect(dx, Math.max(0, dy), dw, H); g.clip();
+  g.translate(jolt[0], jolt[1]);
+  if (out) g.drawImage(out, dx, dy, dw, dh);
+  else {                                                     // fallback without WebGL: crossfade only
+    g.drawImage(a, dx, dy, dw, dh);
+    if (anim.faceK > 0.01) { g.globalAlpha = Math.max(anim.faceK, anim.bodyK); g.drawImage(b, dx, dy, dw, dh); g.globalAlpha = 1; }
+  }
   g.restore();
-  const eg = g.createLinearGradient(AX - 2, 0, AX + 90, 0); eg.addColorStop(0, 'rgba(5,8,12,.95)'); eg.addColorStop(1, 'rgba(5,8,12,0)');
-  g.fillStyle = eg; g.fillRect(AX - 2, 0, 92, H);
   if (m === 'wet') {
+    const eg = g.createLinearGradient(dx - 2, 0, dx + 90, 0); eg.addColorStop(0, 'rgba(5,8,12,.95)'); eg.addColorStop(1, 'rgba(5,8,12,0)');
+    g.fillStyle = eg; g.fillRect(dx - 2, 0, 92, H);
     g.fillStyle = 'rgba(255,255,255,.6)';
     for (const p of bubbles) { ell(p.x, p.y, p.r, p.r); g.fill(); }
+  } else {
+    const lg = g.createLinearGradient(0, 0, 520, 0); lg.addColorStop(0, 'rgba(5,8,12,.35)'); lg.addColorStop(1, 'rgba(5,8,12,0)');
+    g.fillStyle = lg; g.fillRect(0, 0, 520, H);
   }
-  if (sp > 0.45) {                                                       // anime jolt lines at the belly
-    const [bx, by] = bellyScr(), al = Math.min(1, (sp - 0.45) * 1.6);
+  if (anim.k > 0.45) {                                      // anime jolt lines at the belly
+    const [bx, by] = bellyScr(), al = Math.min(1, (anim.k - 0.45) * 1.6), A = M.axis, P = [-A[1], A[0]];
     g.strokeStyle = `rgba(255,255,255,${al})`; g.lineWidth = 3.5; g.lineCap = 'round';
     for (const s of [-1, 1]) for (let k = -1; k <= 1; k++) {
-      g.beginPath(); g.moveTo(bx + s * 70, by + k * 18); g.lineTo(bx + s * 96, by + k * 26); g.stroke();
+      const o = 80, ox = bx + P[0] * s * o + A[0] * k * 20, oy = by + P[1] * s * o + A[1] * k * 20;
+      g.beginPath(); g.moveTo(ox, oy); g.lineTo(ox + P[0] * s * 26 + A[0] * k * 8, oy + P[1] * s * 26 + A[1] * k * 8); g.stroke();
     }
   }
-  if (res && (st.reason === 'blackout' || st.reason === 'samba')) { g.fillStyle = 'rgba(20,20,50,.4)'; g.fillRect(AX, 0, W - AX, H); }
+  if (res && (st.reason === 'blackout' || st.reason === 'samba')) { g.fillStyle = 'rgba(20,20,50,.4)'; g.fillRect(0, 0, W, H); }
 }
 
-function panel(x, y, w, h) { g.fillStyle = 'rgba(8,12,18,.66)'; g.beginPath(); g.roundRect(x, y, w, h, 14); g.fill(); }
+function panel(x, y, w, h) { g.fillStyle = 'rgba(8,12,18,.68)'; g.beginPath(); g.roundRect(x, y, w, h, 14); g.fill(); }
 function bar(x, y, w, label, v, col) {
   g.fillStyle = 'rgba(0,0,0,.45)'; g.beginPath(); g.roundRect(x, y, w, 14, 7); g.fill();
   g.fillStyle = col; g.beginPath(); g.roundRect(x, y, Math.max(14, w * clamp(v, 0, 1)), 14, 7); g.fill();
@@ -297,9 +421,10 @@ function hud() {
   }
   if (st.scene !== 'hold') return;
 
+  const [bx, by] = bellyScr();
   const dark = clamp((32 - st.o2) / 32, 0, 1);
   if (dark > 0) {
-    const v = g.createRadialGradient(960, H / 2, 320 - dark * 220, 960, H / 2, 900);
+    const v = g.createRadialGradient(bx, by, 320 - dark * 220, bx, by, 900);
     v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, `rgba(0,0,0,${0.95 * dark})`);
     g.fillStyle = v; g.fillRect(0, 0, W, H);
   }
@@ -314,12 +439,12 @@ function hud() {
   g.fillText(`SpO₂ ${Math.round(st.spo2)}%`, 64, 176);
   g.fillStyle = '#ff8a8a'; g.font = `600 ${24 + st.pulse * 5}px system-ui`; g.fillText(`♥ ${Math.round(st.hr)}`, 232, 176);
   bar(64, 214, 292, 'composure', 1 - st.tension / 100, st.tension > 75 ? '#ff6b6b' : '#5cc8e8');
-  bar(64, 258, 292, 'urge to breathe', (st.co2 - 4) / (st.thr + 71), '#d9a05b');
+  bar(64, 258, 292, 'urge to breathe', (st.co2 - 4) / (st.thr + 56), '#d9a05b');
 
-  const [bx, by] = bellyScr(), c = st.cue;
+  const c = st.cue;
   if (c) {
     const k = clamp((c.at - st.t) / LEAD, 0, 1);
-    g.lineWidth = 4; g.strokeStyle = 'rgba(255,255,255,.7)'; ell(bx, by, 32, 32); g.stroke();
+    g.lineWidth = 4; g.strokeStyle = 'rgba(255,255,255,.75)'; ell(bx, by, 32, 32); g.stroke();
     g.strokeStyle = c.res === 'miss' ? '#ff6b6b' : c.res ? '#7be0a2' : '#ffc857';
     ell(bx, by, 32 + 110 * k, 32 + 110 * k); g.stroke();
     if (st.count < 3) { g.fillStyle = '#fff'; g.font = '700 15px system-ui'; g.textAlign = 'center'; g.fillText('SPACE', bx, by + 6); }
@@ -327,13 +452,16 @@ function hud() {
   if (st.msgT > 0) {
     g.globalAlpha = Math.min(1, st.msgT * 2); g.textAlign = 'center'; g.font = '700 24px system-ui';
     g.fillStyle = /relaxed|ok/.test(st.msg) ? '#7be0a2' : '#ff8a8a';
-    g.strokeStyle = 'rgba(0,0,0,.6)'; g.lineWidth = 4; g.strokeText(st.msg, bx + 190, by); g.fillText(st.msg, bx + 190, by);
+    const mx = bx + 190, my = st.mode === 'dry' ? by - 150 : by;
+    g.strokeStyle = 'rgba(0,0,0,.6)'; g.lineWidth = 4; g.strokeText(st.msg, mx, my); g.fillText(st.msg, mx, my);
     g.globalAlpha = 1;
   }
   if (st.o2 < 14) { g.textAlign = 'left'; g.fillStyle = '#ff6b6b'; g.font = '700 26px system-ui'; g.fillText('BREATHE NOW', 64, 340); }
 }
 
-function draw() { scene(); hud(); }
+let lastDraw = performance.now();
+function draw() { const n = performance.now(); scene(Math.min(0.05, (n - lastDraw) / 1000) * SPEED); lastDraw = n; hud(); }
+window.__anim = anim;
 
 let last = performance.now();
 function frame(now) {
